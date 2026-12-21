@@ -146,13 +146,18 @@ are configured with
 .B [launchers].picker_profiles;
 only listed built-in or named profile IDs appear in the picker.
 .SH WORKTREES
-.B devx worktree create PROJECT BRANCH [--name NAME] [--no-editor] [--no-terminal]
+.B devx worktree create PROJECT BRANCH [--existing] [--name NAME] [--no-editor] [--no-terminal]
 fetches origin, resolves its default branch, creates a new branch, and puts the
 worktree under the scan-root sibling layout:
 .PP
 .EX
 ~/dev/.worktrees/my-service/feature-login
 .EE
+.PP
+With --existing, the command does not fetch origin or create a branch; it
+checks out BRANCH using locally cached refs only. A local branch is reused
+unchanged, and an origin-only branch is created as a local tracking branch from
+cached origin/BRANCH. BRANCH must exist locally or on origin/BRANCH.
 .PP
 Existing worktrees are discovered with Git and are not moved. New worktrees
 share their primary project's configuration overlays and open in the configured
@@ -166,6 +171,24 @@ not bypass confirmation; use --yes only for non-interactive automation. After
 successful interactive removal, devx separately offers safe local branch
 deletion with git branch -d. Non-interactive removal retains the local branch.
 Remote branches are never changed or offered for deletion.
+.SH BRANCHES
+.B devx branches [PROJECT] [--fetch] [--json]
+lists local branches and cached origin branches for a registered project name,
+a path to a Git repository, or the repository containing the current directory.
+Local branches come from refs/heads/*; origin branches come from
+refs/remotes/origin/* with the origin/ prefix removed and the symbolic
+origin/HEAD excluded. Sections are sorted alphabetically and the current branch
+is marked; it is null when HEAD is detached.
+.PP
+Without --fetch, only locally cached refs are read. --fetch runs
+git fetch --prune origin first and fails clearly when the repository has no
+origin remote.
+.PP
+--json prints one machine-readable object to standard output:
+.PP
+.EX
+{"repository":"/path/to/repo","current":"main","local":["main"],"origin":["main"]}
+.EE
 .SH CONFIGURATION OVERLAYS
 Set up a project once. With no project argument, fzf selects a checkout.
 .PP
