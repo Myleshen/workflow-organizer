@@ -58,6 +58,8 @@ enum Commands {
     Project(ProjectCommand),
     /// Open a registered project or worktree in configured applications.
     Open(OpenArgs),
+    /// List local and origin branches for a project or repository.
+    Branches(BranchesArgs),
     /// Open or configure the terminal workspace.
     Workspace(WorkspaceArgs),
     /// Interactively select common project, worktree, and configuration actions.
@@ -119,8 +121,11 @@ enum WorktreeCommand {
     Create {
         /// Registered primary project.
         project: String,
-        /// New branch name for the worktree.
+        /// Branch name for the worktree.
         branch: String,
+        /// Check out an existing branch instead of creating a new one; uses local BRANCH or cached origin/BRANCH
+        #[arg(long)]
+        existing: bool,
         /// Registry name. Defaults to <project>-<branch>.
         #[arg(long)]
         name: Option<String>,
@@ -172,6 +177,18 @@ struct OpenArgs {
     /// Named launcher profile or built-in target: terminal, workspace, config-editor, editor-terminal, editor-workspace. Defaults to terminal for automation.
     #[arg(long, default_value = "terminal")]
     profile: String,
+}
+
+#[derive(Args)]
+struct BranchesArgs {
+    /// Registered project name or path to a Git repository. Defaults to the current repository.
+    project: Option<String>,
+    /// Fetch and prune origin before listing branches.
+    #[arg(long)]
+    fetch: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -274,6 +291,7 @@ fn run(command: Commands, paths: &Paths) -> Result<()> {
         Commands::Launcher(command) => launcher(command, paths),
         Commands::Project(command) => project(command, paths),
         Commands::Open(args) => open(args, paths),
+        Commands::Branches(args) => branches(args, paths),
         Commands::Workspace(args) => workspace(args, paths),
         Commands::Pick => pick(paths),
         Commands::Worktree(command) => worktree(command, paths),
@@ -775,7 +793,7 @@ fn pick_worktree(paths: &Paths) -> Result<()> {
     let branch: String = Input::new()
         .with_prompt("New branch name")
         .interact_text()?;
-    worktree_create(project, branch, None, false, false, paths)
+    worktree_create(project, branch, None, false, false, false, paths)
 }
 
 fn pick_remove_worktree(paths: &Paths) -> Result<()> {
@@ -1909,10 +1927,19 @@ fn worktree(command: WorktreeCommand, paths: &Paths) -> Result<()> {
         WorktreeCommand::Create {
             project,
             branch,
+            existing,
             name,
             no_editor,
             no_terminal,
-        } => worktree_create(project, branch, name, no_editor, no_terminal, paths),
+        } => worktree_create(
+            project,
+            branch,
+            name,
+            existing,
+            no_editor,
+            no_terminal,
+            paths,
+        ),
         WorktreeCommand::Remove {
             project,
             force,
@@ -1925,6 +1952,7 @@ fn worktree_create(
     project: String,
     branch: String,
     name: Option<String>,
+    existing: bool,
     no_editor: bool,
     no_terminal: bool,
     paths: &Paths,
@@ -1953,22 +1981,59 @@ fn worktree_create(
         bail!("worktree path already exists: {}", destination.display());
     }
 
-    println!("Fetching origin for worktree {worktree_name}...");
-    let default_branch = fetch_default_branch(&primary.path)?;
-    update_primary_default_branch(&primary.path, &default_branch)?;
-    println!("Creating worktree at {}...", destination.display());
-    run_git(
-        &primary.path,
-        [
-            "worktree",
-            "add",
-            "--no-track",
-            "-b",
-            &branch,
-            &destination.to_string_lossy(),
-            &format!("origin/{default_branch}"),
-        ],
-    )?;
+    let created_local_branch = if existing {
+        let local_ref = format!("refs/heads/{branch}");
+        let origin_ref = format!("refs/remotes/origin/{branch}");
+        let local_exists = git_ref_exists(&primary.path, &local_ref)?;
+        let origin_exists = git_ref_exists(&primary.path, &origin_ref)?;
+        if !local_exists && !origin_exists {
+            bail!(
+                "branch '{branch}' must exist locally as '{branch}' or on 'origin/{branch}'; fetch origin or create the branch first"
+            );
+        }
+        println!("Creating worktree at {}...", destination.display());
+        let destination_arg = destination.to_string_lossy();
+        if local_exists {
+            run_git_vec(
+                &primary.path,
+                &["worktree", "add", &destination_arg, &branch],
+            )?;
+            false
+        } else {
+            let remote_ref = format!("origin/{branch}");
+            run_git_vec(
+                &primary.path,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &branch,
+                    "--track",
+                    &destination_arg,
+                    &remote_ref,
+                ],
+            )?;
+            true
+        }
+    } else {
+        println!("Fetching origin for worktree {worktree_name}...");
+        let default_branch = fetch_default_branch(&primary.path)?;
+        update_primary_default_branch(&primary.path, &default_branch)?;
+        println!("Creating worktree at {}...", destination.display());
+        run_git(
+            &primary.path,
+            [
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                &branch,
+                &destination.to_string_lossy(),
+                &format!("origin/{default_branch}"),
+            ],
+        )?;
+        true
+    };
     config.projects.push(Project {
         name: worktree_name.clone(),
         path: destination.clone(),
@@ -1980,10 +2045,16 @@ fn worktree_create(
         .projects
         .sort_by(|left, right| left.name.cmp(&right.name));
     if let Err(error) = save_config(paths, &config) {
-        let residual = rollback_created_worktree(&primary.path, &destination, &branch);
+        let residual =
+            rollback_created_worktree(&primary.path, &destination, &branch, created_local_branch);
         if residual.is_empty() {
+            if created_local_branch {
+                bail!(
+                    "worktree registration failed: {error}; the new worktree and local branch were rolled back"
+                );
+            }
             bail!(
-                "worktree registration failed: {error}; the new worktree and local branch were rolled back"
+                "worktree registration failed: {error}; the new worktree was rolled back and the existing local branch was preserved"
             );
         }
         bail!(
@@ -2006,7 +2077,29 @@ fn worktree_create(
     Ok(())
 }
 
-fn rollback_created_worktree(primary: &Path, destination: &Path, branch: &str) -> Vec<String> {
+fn git_ref_exists(repository: &Path, reference: &str) -> Result<bool> {
+    let output = Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", reference])
+        .current_dir(repository)
+        .output()
+        .context("could not start git")?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git failed in {}: {}",
+            repository.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+fn rollback_created_worktree(
+    primary: &Path,
+    destination: &Path,
+    branch: &str,
+    delete_branch: bool,
+) -> Vec<String> {
     let mut residual = Vec::new();
     if Command::new("git")
         .args(["worktree", "remove", "--force"])
@@ -2017,11 +2110,12 @@ fn rollback_created_worktree(primary: &Path, destination: &Path, branch: &str) -
     {
         residual.push(format!("worktree at {}", destination.display()));
     }
-    if Command::new("git")
-        .args(["branch", "-D", branch])
-        .current_dir(primary)
-        .status()
-        .map_or(true, |status| !status.success())
+    if delete_branch
+        && Command::new("git")
+            .args(["branch", "-D", branch])
+            .current_dir(primary)
+            .status()
+            .map_or(true, |status| !status.success())
     {
         residual.push(format!("local branch '{branch}'"));
     }
@@ -2190,6 +2284,162 @@ fn open(args: OpenArgs, paths: &Paths) -> Result<()> {
     refresh_project_status(&mut config, &project.path)?;
     save_cache(paths, &config)?;
     Ok(())
+}
+
+#[derive(Debug)]
+struct BranchListing {
+    repository: PathBuf,
+    current: Option<String>,
+    local: Vec<String>,
+    origin: Vec<String>,
+}
+
+fn branches(args: BranchesArgs, paths: &Paths) -> Result<()> {
+    let repository = resolve_repository(args.project.as_deref(), paths)?;
+    let listing = list_branches(&repository, args.fetch)?;
+    if args.json {
+        println!("{}", branches_json(&listing));
+    } else {
+        print!("{}", format_branch_listing(&listing));
+    }
+    Ok(())
+}
+
+fn resolve_repository(project: Option<&str>, paths: &Paths) -> Result<PathBuf> {
+    let Some(project) = project else {
+        return git_toplevel(Path::new("."));
+    };
+    let candidate = expand_home_path(project)?;
+    if candidate.exists() && !candidate.is_dir() {
+        bail!("'{project}' is not a directory");
+    }
+    if candidate.is_dir()
+        && let Ok(repository) = git_toplevel(&candidate)
+    {
+        return Ok(repository);
+    }
+    let config = load_config(paths).with_context(|| {
+        format!(
+            "'{project}' is not a Git repository and configuration could not be loaded; pass a path to a Git repository"
+        )
+    })?;
+    let projects = available_projects(&config)?;
+    let resolved = get_project(&projects, project)?;
+    git_toplevel(&resolved.path).with_context(|| {
+        format!(
+            "registered project '{project}' is not a Git repository: {}",
+            resolved.path.display()
+        )
+    })
+}
+
+fn git_toplevel(path: &Path) -> Result<PathBuf> {
+    let toplevel = git_output(path, ["rev-parse", "--show-toplevel"])
+        .with_context(|| format!("{} is not inside a Git repository", path.display()))?;
+    fs::canonicalize(&toplevel)
+        .with_context(|| format!("cannot resolve repository path {toplevel}"))
+}
+
+fn list_branches(repository: &Path, fetch: bool) -> Result<BranchListing> {
+    if fetch {
+        if git_output(repository, ["remote", "get-url", "origin"]).is_err() {
+            bail!(
+                "repository {} has no 'origin' remote to fetch",
+                repository.display()
+            );
+        }
+        run_git(repository, ["fetch", "--prune", "origin"])
+            .with_context(|| format!("could not fetch origin for {}", repository.display()))?;
+    }
+    let refs = git_output(
+        repository,
+        [
+            "for-each-ref",
+            "--format=%(refname)%09%(symref)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ],
+    )
+    .with_context(|| format!("could not list branches in {}", repository.display()))?;
+    let mut local = BTreeSet::new();
+    let mut origin = BTreeSet::new();
+    for line in refs.lines() {
+        let (reference, symref) = line.split_once('\t').unwrap_or((line, ""));
+        if let Some(branch) = reference.strip_prefix("refs/heads/") {
+            local.insert(branch.to_owned());
+        } else if let Some(branch) = reference.strip_prefix("refs/remotes/origin/")
+            && symref.is_empty()
+            && branch != "HEAD"
+        {
+            origin.insert(branch.to_owned());
+        }
+    }
+    Ok(BranchListing {
+        repository: repository.to_owned(),
+        current: git_branch(repository),
+        local: local.into_iter().collect(),
+        origin: origin.into_iter().collect(),
+    })
+}
+
+fn format_branch_listing(listing: &BranchListing) -> String {
+    let mut output = format!("{}\nLocal\n", listing.repository.display());
+    for branch in &listing.local {
+        let marker = if listing.current.as_deref() == Some(branch) {
+            "*"
+        } else {
+            " "
+        };
+        output.push_str(&format!("{marker} {branch}\n"));
+    }
+    output.push_str("Origin\n");
+    for branch in &listing.origin {
+        output.push_str(&format!("  {branch}\n"));
+    }
+    output
+}
+
+fn branches_json(listing: &BranchListing) -> String {
+    let current = listing
+        .current
+        .as_deref()
+        .map_or_else(|| "null".to_owned(), json_string);
+    let list = |branches: &[String]| {
+        branches
+            .iter()
+            .map(|branch| json_string(branch))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{{\"repository\":{},\"current\":{},\"local\":[{}],\"origin\":[{}]}}",
+        json_string(&listing.repository.display().to_string()),
+        current,
+        list(&listing.local),
+        list(&listing.origin)
+    )
+}
+
+fn json_string(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character < ' ' => {
+                write!(escaped, "\\u{:04x}", character as u32).ok();
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped.push('"');
+    escaped
 }
 
 fn launch_profile(config: &Config, project: &Project, profile_id: &str) -> Result<()> {
@@ -4402,7 +4652,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(rollback_created_worktree(&repository, &worktree, "feature").is_empty());
+        assert!(rollback_created_worktree(&repository, &worktree, "feature", true).is_empty());
         assert!(!worktree.exists());
         assert!(
             !Command::new("git")
@@ -5101,5 +5351,422 @@ mod tests {
             ghostty_workspace_script(Path::new("/tmp/project"), "zsh -ilc 'lazygit'", false);
         assert!(!script.contains("new tab in target_window"));
         assert!(script.contains("new window with configuration"));
+    }
+
+    fn init_branch_test_repo(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        run_git(path, ["init", "--initial-branch", "main"]).unwrap();
+        run_git(path, ["config", "user.email", "devx@example.test"]).unwrap();
+        run_git(path, ["config", "user.name", "devx test"]).unwrap();
+        fs::write(path.join("README"), "test\n").unwrap();
+        run_git(path, ["add", "README"]).unwrap();
+        run_git(path, ["commit", "-m", "initial"]).unwrap();
+    }
+
+    fn setup_clone_with_origin(directory: &Path) -> (PathBuf, PathBuf) {
+        let source = directory.join("source");
+        let remote = directory.join("remote.git");
+        let clone = directory.join("clone");
+        init_branch_test_repo(&source);
+        run_git(
+            &source,
+            [
+                "init",
+                "--bare",
+                "--initial-branch",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        run_git(
+            &source,
+            ["remote", "add", "origin", remote.to_str().unwrap()],
+        )
+        .unwrap();
+        run_git(&source, ["push", "origin", "main"]).unwrap();
+        run_git(&source, ["checkout", "-b", "release"]).unwrap();
+        fs::write(source.join("release.txt"), "release\n").unwrap();
+        run_git(&source, ["add", "release.txt"]).unwrap();
+        run_git(&source, ["commit", "-m", "release"]).unwrap();
+        run_git(&source, ["push", "origin", "release"]).unwrap();
+        run_git(&source, ["checkout", "main"]).unwrap();
+        run_git(
+            &source,
+            ["clone", remote.to_str().unwrap(), clone.to_str().unwrap()],
+        )
+        .unwrap();
+        run_git(&clone, ["remote", "set-head", "origin", "main"]).unwrap();
+        (source, clone)
+    }
+
+    #[test]
+    fn branches_cli_accepts_project_fetch_and_json() {
+        let cli = Cli::try_parse_from(["devx", "branches", "api", "--fetch", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Branches(BranchesArgs { project: Some(project), fetch: true, json: true }) if project == "api"
+        ));
+    }
+
+    #[test]
+    fn branches_lists_local_and_origin_refs_without_origin_head() {
+        let directory = tempdir().unwrap();
+        let (_, clone) = setup_clone_with_origin(directory.path());
+        run_git(&clone, ["branch", "local-only"]).unwrap();
+        let clone = fs::canonicalize(clone).unwrap();
+
+        assert_eq!(
+            git_output(&clone, ["symbolic-ref", "refs/remotes/origin/HEAD"]).unwrap(),
+            "refs/remotes/origin/main"
+        );
+        let listing = list_branches(&clone, false).unwrap();
+
+        assert_eq!(listing.repository, clone);
+        assert_eq!(listing.current.as_deref(), Some("main"));
+        assert_eq!(listing.local, ["local-only", "main"]);
+        assert_eq!(listing.origin, ["main", "release"]);
+    }
+
+    #[test]
+    fn branches_reports_null_current_for_detached_head() {
+        let directory = tempdir().unwrap();
+        let (_, clone) = setup_clone_with_origin(directory.path());
+        run_git(&clone, ["checkout", "--detach"]).unwrap();
+        let clone = fs::canonicalize(clone).unwrap();
+
+        let listing = list_branches(&clone, false).unwrap();
+
+        assert_eq!(listing.current, None);
+        assert!(branches_json(&listing).starts_with(&format!(
+            "{{\"repository\":\"{}\",\"current\":null,",
+            clone.display()
+        )));
+    }
+
+    #[test]
+    fn branches_fetch_refreshes_origin_refs_from_bare_remote() {
+        let directory = tempdir().unwrap();
+        let (source, clone) = setup_clone_with_origin(directory.path());
+        run_git(&source, ["checkout", "-b", "remote-new"]).unwrap();
+        fs::write(source.join("new.txt"), "new\n").unwrap();
+        run_git(&source, ["add", "new.txt"]).unwrap();
+        run_git(&source, ["commit", "-m", "new"]).unwrap();
+        run_git(&source, ["push", "origin", "remote-new"]).unwrap();
+        run_git(&source, ["push", "origin", "--delete", "release"]).unwrap();
+
+        let before = list_branches(&clone, false).unwrap();
+        assert_eq!(before.origin, ["main", "release"]);
+
+        let after = list_branches(&clone, true).unwrap();
+        assert_eq!(after.origin, ["main", "remote-new"]);
+    }
+
+    #[test]
+    fn branches_fetch_requires_origin_remote() {
+        let directory = tempdir().unwrap();
+        let repository = directory.path().join("local");
+        init_branch_test_repo(&repository);
+
+        let error = list_branches(&repository, true).unwrap_err();
+
+        assert!(error.to_string().contains("has no 'origin' remote"));
+    }
+
+    #[test]
+    fn branches_resolves_project_paths_and_registered_names() {
+        let directory = tempdir().unwrap();
+        let (_, clone) = setup_clone_with_origin(directory.path());
+        let clone = fs::canonicalize(clone).unwrap();
+        let nested = clone.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let paths = Paths {
+            config_dir: directory.path().join("devx"),
+        };
+
+        assert_eq!(
+            resolve_repository(Some(nested.to_str().unwrap()), &paths).unwrap(),
+            clone
+        );
+
+        let config = Config {
+            projects: vec![Project {
+                name: "api".into(),
+                path: clone.clone(),
+                template_project: None,
+                branch: None,
+                is_worktree: false,
+            }],
+            ..Config::default()
+        };
+        save_config(&paths, &config).unwrap();
+
+        assert_eq!(resolve_repository(Some("api"), &paths).unwrap(), clone);
+        assert!(resolve_repository(Some("missing"), &paths).is_err());
+    }
+
+    #[test]
+    fn branches_json_and_human_output_mark_current_branch() {
+        let listing = BranchListing {
+            repository: PathBuf::from("/tmp/repo \"quoted\""),
+            current: Some("feature/x".into()),
+            local: vec!["feature/x".into(), "main".into()],
+            origin: vec!["main".into(), "release".into()],
+        };
+
+        assert_eq!(
+            branches_json(&listing),
+            r#"{"repository":"/tmp/repo \"quoted\"","current":"feature/x","local":["feature/x","main"],"origin":["main","release"]}"#
+        );
+        let human = format_branch_listing(&listing);
+        assert!(human.contains("Local\n* feature/x\n  main\n"));
+        assert!(human.contains("Origin\n  main\n  release\n"));
+    }
+
+    fn setup_worktree_test_paths(directory: &Path, clone: &Path) -> Paths {
+        let paths = Paths {
+            config_dir: directory.join("devx"),
+        };
+        let config = Config {
+            projects: vec![Project {
+                name: "api".into(),
+                path: clone.to_owned(),
+                template_project: None,
+                branch: None,
+                is_worktree: false,
+            }],
+            ..Config::default()
+        };
+        save_config(&paths, &config).unwrap();
+        save_cache(&paths, &config).unwrap();
+        paths
+    }
+
+    #[test]
+    fn worktree_create_cli_accepts_existing_flag() {
+        let cli = Cli::try_parse_from([
+            "devx",
+            "worktree",
+            "create",
+            "api",
+            "release",
+            "--existing",
+            "--name",
+            "rel",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Worktree(WorktreeCommand::Create { existing: true, .. })
+        ));
+    }
+
+    #[test]
+    fn worktree_create_existing_local_branch_checks_out_its_commit_without_fetching() {
+        let directory = tempdir().unwrap();
+        let (_, clone) = setup_clone_with_origin(directory.path());
+        run_git(&clone, ["branch", "release", "origin/release"]).unwrap();
+        let release_commit = git_output(&clone, ["rev-parse", "release"]).unwrap();
+        let main_commit = git_output(&clone, ["rev-parse", "main"]).unwrap();
+        assert_ne!(release_commit, main_commit);
+        run_git(
+            &clone,
+            ["remote", "set-url", "origin", "/nonexistent/remote"],
+        )
+        .unwrap();
+        let paths = setup_worktree_test_paths(directory.path(), &clone);
+
+        worktree_create(
+            "api".into(),
+            "release".into(),
+            Some("api-release".into()),
+            true,
+            true,
+            true,
+            &paths,
+        )
+        .unwrap();
+
+        let destination = directory.path().join(".worktrees/api/release");
+        assert_eq!(
+            git_output(&destination, ["branch", "--show-current"]).unwrap(),
+            "release"
+        );
+        assert_eq!(
+            git_output(&destination, ["rev-parse", "HEAD"]).unwrap(),
+            release_commit
+        );
+        assert_eq!(
+            git_output(&clone, ["rev-parse", "release"]).unwrap(),
+            release_commit
+        );
+        let config = load_config(&paths).unwrap();
+        assert!(config.projects.iter().any(|project| {
+            project.name == "api-release"
+                && project.path == destination
+                && project.branch.as_deref() == Some("release")
+                && project.template_project.as_deref() == Some("api")
+        }));
+    }
+
+    #[test]
+    fn worktree_create_existing_origin_branch_creates_tracking_branch_without_fetching() {
+        let directory = tempdir().unwrap();
+        let (_, clone) = setup_clone_with_origin(directory.path());
+        let origin_release = git_output(&clone, ["rev-parse", "origin/release"]).unwrap();
+        let main_commit = git_output(&clone, ["rev-parse", "main"]).unwrap();
+        assert_ne!(origin_release, main_commit);
+        assert!(!git_ref_exists(&clone, "refs/heads/release").unwrap());
+        run_git(
+            &clone,
+            ["remote", "set-url", "origin", "/nonexistent/remote"],
+        )
+        .unwrap();
+        let paths = setup_worktree_test_paths(directory.path(), &clone);
+
+        worktree_create(
+            "api".into(),
+            "release".into(),
+            Some("api-release".into()),
+            true,
+            true,
+            true,
+            &paths,
+        )
+        .unwrap();
+
+        let destination = directory.path().join(".worktrees/api/release");
+        assert_eq!(
+            git_output(&destination, ["branch", "--show-current"]).unwrap(),
+            "release"
+        );
+        assert_eq!(
+            git_output(&destination, ["rev-parse", "HEAD"]).unwrap(),
+            origin_release
+        );
+        assert_eq!(
+            git_output(&destination, ["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
+            "origin/release"
+        );
+        assert_eq!(
+            git_output(&clone, ["rev-parse", "refs/heads/release"]).unwrap(),
+            origin_release
+        );
+    }
+
+    #[test]
+    fn worktree_create_existing_missing_branch_errors() {
+        let directory = tempdir().unwrap();
+        let (_, clone) = setup_clone_with_origin(directory.path());
+        let paths = setup_worktree_test_paths(directory.path(), &clone);
+
+        let error = worktree_create(
+            "api".into(),
+            "missing".into(),
+            None,
+            true,
+            true,
+            true,
+            &paths,
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("missing"), "{message}");
+        assert!(message.contains("origin/missing"), "{message}");
+        assert!(!directory.path().join(".worktrees/api/missing").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_create_existing_branch_rollback_preserves_local_branch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let (_, clone) = setup_clone_with_origin(directory.path());
+        run_git(&clone, ["branch", "release", "origin/release"]).unwrap();
+        let release_commit = git_output(&clone, ["rev-parse", "release"]).unwrap();
+        let paths = setup_worktree_test_paths(directory.path(), &clone);
+        let permissions = fs::metadata(&paths.config_dir).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_mode(0o555);
+        fs::set_permissions(&paths.config_dir, readonly).unwrap();
+
+        let result = worktree_create(
+            "api".into(),
+            "release".into(),
+            Some("api-release".into()),
+            true,
+            true,
+            true,
+            &paths,
+        );
+
+        fs::set_permissions(&paths.config_dir, permissions).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("worktree registration failed"), "{error}");
+        assert!(
+            error.contains("existing local branch was preserved"),
+            "{error}"
+        );
+        assert!(!directory.path().join(".worktrees/api/release").exists());
+        assert_eq!(
+            git_output(&clone, ["rev-parse", "release"]).unwrap(),
+            release_commit
+        );
+        let config = load_config(&paths).unwrap();
+        assert!(
+            !config
+                .projects
+                .iter()
+                .any(|project| project.name == "api-release")
+        );
+    }
+
+    #[test]
+    fn worktree_create_new_branch_still_fetches_and_creates_from_origin_default() {
+        let directory = tempdir().unwrap();
+        let (source, clone) = setup_clone_with_origin(directory.path());
+        fs::write(source.join("next.txt"), "next\n").unwrap();
+        run_git(&source, ["add", "next.txt"]).unwrap();
+        run_git(&source, ["commit", "-m", "next"]).unwrap();
+        run_git(&source, ["push", "origin", "main"]).unwrap();
+        let latest_main = git_output(&source, ["rev-parse", "main"]).unwrap();
+        assert_ne!(
+            latest_main,
+            git_output(&clone, ["rev-parse", "origin/main"]).unwrap()
+        );
+        let paths = setup_worktree_test_paths(directory.path(), &clone);
+
+        worktree_create(
+            "api".into(),
+            "feature/login".into(),
+            None,
+            false,
+            true,
+            true,
+            &paths,
+        )
+        .unwrap();
+
+        let destination = directory.path().join(".worktrees/api/feature-login");
+        assert_eq!(
+            git_output(&destination, ["branch", "--show-current"]).unwrap(),
+            "feature/login"
+        );
+        assert_eq!(
+            git_output(&destination, ["rev-parse", "HEAD"]).unwrap(),
+            latest_main
+        );
+        assert_eq!(
+            git_output(&clone, ["rev-parse", "refs/heads/feature/login"]).unwrap(),
+            latest_main
+        );
+        let config = load_config(&paths).unwrap();
+        assert!(config.projects.iter().any(|project| {
+            project.name == "api-feature-login"
+                && project.path == destination
+                && project.branch.as_deref() == Some("feature/login")
+        }));
     }
 }

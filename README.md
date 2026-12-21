@@ -315,6 +315,16 @@ creates the new branch from the current `origin/<default-branch>`, then
 registers the worktree. Its default registry name is `my-service-feature-login`;
 override it with `--name` when needed.
 
+Use `--existing` to check out a branch that already exists instead of creating a
+new one. It uses locally cached refs without fetching: a local `BRANCH` is
+checked out directly, while an origin-only branch is checked out from cached
+`origin/BRANCH` as a local tracking branch. The branch must exist locally or on
+`origin/<branch>`.
+
+```sh
+devx worktree create my-service feature/login --existing
+```
+
 After creation, `devx` opens the new worktree in the configured editor and
 terminal automatically. Agents and other non-interactive callers can suppress
 both launchers:
@@ -345,6 +355,29 @@ the main project's managed overlays while retaining its own registered name.
 Existing worktrees remain where they are. `devx` discovers them through
 `git worktree list`, including repository-local `.worktrees` layouts, without
 moving or modifying them.
+
+## Branches
+
+List local branches (`refs/heads/*`) and cached origin branches
+(`refs/remotes/origin/*`, excluding the symbolic `origin/HEAD`) for a registered
+project name, a path to a Git repository, or the repository containing the
+current directory:
+
+```sh
+devx branches my-service
+devx branches ~/dev/my-service
+devx branches --json
+```
+
+`--fetch` runs `git fetch --prune origin` before listing. Without it, only
+locally cached refs are read. The current branch is marked in human output and
+is `null` when `HEAD` is detached.
+
+`--json` prints exactly one object to stdout:
+
+```json
+{"repository":"/Users/example/dev/my-service","current":"main","local":["main"],"origin":["main","release"]}
+```
 
 ## Managed Configuration Overlays
 
